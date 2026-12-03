@@ -15,36 +15,16 @@
 package redfish
 
 import (
-	"cmp"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-// testMAC is a documentation-range address (RFC 7042).
-const testMAC = "00:00:5e:00:53:10"
-
-// fakeBMC serves the Redfish routes the component-integrity join needs. A TargetComponentURI
-// naming a nonexistent adapter gets a 200 and an unquoted schema stub rather than a 404, so it
-// fails to decode.
-func fakeBMC(t *testing.T, targetURI string) *httptest.Server {
-	t.Helper()
-	return fakeBMCWithSPDM(t, targetURI, "")
-}
-
-// fakeBMCWithSPDM is fakeBMC with a measurement set on the SPDM component.
-func fakeBMCWithSPDM(t *testing.T, targetURI, spdm string) *httptest.Server {
-	t.Helper()
-	server, _ := serveRoutes(t, bmcRoutes(targetURI, spdm))
-	return server
-}
 
 // serveRoutes answers each path in routes with its body and anything else with a 404, and returns
 // how many times a path was read.
@@ -71,52 +51,6 @@ func serveRoutes(t *testing.T, routes map[string]string) (*httptest.Server, func
 	}
 }
 
-// bmcRoutes is a BMC with one SPDM NIC, behind targetURI, and its TPM.
-func bmcRoutes(targetURI, spdm string) map[string]string {
-	spdm = cmp.Or(spdm, `"SPDM":{}`)
-	return map[string]string{
-		"/redfish/v1/ComponentIntegrity": `{"Members":[
-			{"@odata.id":"/redfish/v1/ComponentIntegrity/OCPSlot-022-00"},
-			{"@odata.id":"/redfish/v1/ComponentIntegrity/TPM-1"}]}`,
-
-		"/redfish/v1/ComponentIntegrity/OCPSlot-022-00": `{
-			"Id":"OCPSlot-022-00","ComponentIntegrityType":"SPDM",` + spdm + `,
-			"TargetComponentURI":"` + targetURI + `"}`,
-
-		// The TPM shares the collection and must be skipped, not treated as a failure.
-		"/redfish/v1/ComponentIntegrity/TPM-1": `{
-			"Id":"TPM-1","ComponentIntegrityType":"TPM",
-			"TargetComponentURI":"/redfish/v1/Managers/1",
-			"Actions":{"#ComponentIntegrity.TPMGetSignedMeasurements":{
-				"target":"/redfish/v1/ComponentIntegrity/TPM-1/Actions/ComponentIntegrity.TPMGetSignedMeasurements"}}}`,
-
-		// Collections the client discovers through: the member names are vendor-chosen, so
-		// nothing is assembled from a constant.
-		"/redfish/v1/Managers": `{"Members":[{"@odata.id":"/redfish/v1/Managers/1"}]}`,
-		"/redfish/v1/Systems":  `{"Members":[{"@odata.id":"/redfish/v1/Systems/1"}]}`,
-		// HPE keeps the IDevID under an OEM path, so its standard collection does not list one.
-		"/redfish/v1/Managers/1/Certificates": `{"Members":[]}`,
-
-		"/redfish/v1/Chassis/1/NetworkAdapters": `{"Members":[
-			{"@odata.id":"/redfish/v1/Chassis/1/NetworkAdapters/DA000000"}]}`,
-
-		"/redfish/v1/Chassis/1/NetworkAdapters/DA000000": `{
-			"Id":"DA000000","Model":"Example 100G NIC","SerialNumber":"SN0000000001",
-			"Location":{"PartLocation":{"LocationType":"Slot","LocationOrdinalValue":22}},
-			"Controllers":[{"FirmwarePackageVersion":"235.1.208.0"}],
-			"Ports":{"@odata.id":"/redfish/v1/Chassis/1/NetworkAdapters/DA000000/Ports"}}`,
-
-		"/redfish/v1/Chassis/1/NetworkAdapters/DA000000/Ports": `{"Members":[
-			{"@odata.id":"/redfish/v1/Chassis/1/NetworkAdapters/DA000000/Ports/1"}]}`,
-
-		"/redfish/v1/Chassis/1/NetworkAdapters/DA000000/Ports/1": `{
-			"Ethernet":{"AssociatedMACAddresses":["` + testMAC + `"]}}`,
-
-		// The stub the iLO serves for a nonexistent adapter.
-		"/redfish/v1/Chassis/1/NetworkAdapters/00000000": "{\n  error:\n  {\n    code: string,\n    message: string\n  }\n}",
-	}
-}
-
 // serveTPMDiscovery answers the reads quoteTarget makes, with TPM-1 covering the manager, and
 // reports whether the request was one of them.
 func serveTPMDiscovery(w http.ResponseWriter, r *http.Request) bool {
@@ -136,79 +70,6 @@ func serveTPMDiscovery(w http.ResponseWriter, r *http.Request) bool {
 
 func clientFor(server *httptest.Server) *Client {
 	return NewClient(server.URL, "user", "secret", server.Client())
-}
-
-// The slot the component is named for is the only join left when the target URI is a dead end.
-func TestComponentIntegrityForFallsBackToSlotWhenTargetIsBogus(t *testing.T) {
-	server := fakeBMC(t, "/redfish/v1/Chassis/1/NetworkAdapters/00000000")
-	defer server.Close()
-
-	ci, adapter, bmcMAC, err := clientFor(server).ComponentIntegrityFor(t.Context(), testMAC)
-	require.NoError(t, err)
-	assert.Equal(t, "OCPSlot-022-00", ci.ID)
-	assert.Equal(t, "Example 100G NIC", adapter.Model)
-	assert.Equal(t, testMAC, bmcMAC)
-}
-
-func TestComponentIntegrityForUsesTargetWhenItResolves(t *testing.T) {
-	server := fakeBMC(t, "/redfish/v1/Chassis/1/NetworkAdapters/DA000000")
-	defer server.Close()
-
-	ci, adapter, bmcMAC, err := clientFor(server).ComponentIntegrityFor(t.Context(), testMAC)
-	require.NoError(t, err)
-	assert.Equal(t, "OCPSlot-022-00", ci.ID)
-	assert.Equal(t, testMAC, bmcMAC)
-	assert.Equal(t, 22, adapter.Location.PartLocation.LocationOrdinalValue)
-}
-
-// The MAC is the join: an unknown one must fail, not be handed whatever sits in the slot.
-func TestComponentIntegrityForRejectsUnknownMAC(t *testing.T) {
-	server := fakeBMC(t, "/redfish/v1/Chassis/1/NetworkAdapters/00000000")
-	defer server.Close()
-
-	_, _, _, err := clientFor(server).ComponentIntegrityFor(t.Context(), "aa:bb:cc:dd:ee:ff")
-	require.ErrorContains(t, err, "no SPDM component on the BMC reports MAC")
-}
-
-// Echoing the caller's spelling would leave the verifier comparing a value with itself.
-func TestComponentIntegrityForReturnsBMCSpellingOfMAC(t *testing.T) {
-	server := fakeBMC(t, "/redfish/v1/Chassis/1/NetworkAdapters/00000000")
-	defer server.Close()
-
-	_, _, bmcMAC, err := clientFor(server).ComponentIntegrityFor(t.Context(), "00:00:5E:00:53:10")
-	require.NoError(t, err)
-	assert.Equal(t, testMAC, bmcMAC, "must be the BMC's spelling, not the caller's")
-}
-
-func TestComponentIntegrityForRejectsWhenNoSlotMatches(t *testing.T) {
-	server := fakeBMC(t, "/redfish/v1/Chassis/1/NetworkAdapters/00000000")
-	defer server.Close()
-
-	client := clientFor(server)
-	ci := &ComponentIntegrity{
-		ID:                 "OCPSlot-099-00",
-		Type:               "SPDM",
-		TargetComponentURI: "/redfish/v1/Chassis/1/NetworkAdapters/00000000",
-	}
-	adapter, err := client.targetAdapter(t.Context(), ci)
-	require.NoError(t, err, "every adapter read, so this is a definitive miss rather than unknown")
-	assert.Nil(t, adapter, "slot 99 is not present and must not resolve to slot 22's adapter")
-}
-
-// A search truncated by a BMC that stopped answering must not read as "no component has this MAC".
-func TestComponentIntegrityForDistinguishesAnUnreadableTargetFromAMiss(t *testing.T) {
-	server := fakeBMC(t, "/redfish/v1/Chassis/1/NetworkAdapters/00000000")
-	server.Close() // nothing will answer
-
-	client := clientFor(server)
-	ci := &ComponentIntegrity{
-		ID:                 "NotSlotNamed",
-		Type:               "SPDM",
-		TargetComponentURI: "/redfish/v1/Chassis/1/NetworkAdapters/00000000",
-	}
-	adapter, err := client.targetAdapter(t.Context(), ci)
-	assert.Nil(t, adapter)
-	assert.Error(t, err, "an unreachable BMC is unknown, not a definitive non-adapter")
 }
 
 // A BMC can serve the leaf, intermediates and the root in one CertificateString. Returning the
@@ -245,15 +106,12 @@ MIIBAw==
 	assert.Equal(t, []byte{0x30, 0x82, 0x01, 0x01}, got[0], "the leaf comes first")
 }
 
-// A Dell iDRAC: the manager and system members are named differently, the IDevID lives in the
-// standard per-manager Certificates collection, and the ComponentIntegrity TPM member exposes no
+// A Dell iDRAC: the manager member is named differently, the IDevID lives in the standard
+// per-manager Certificates collection, and the ComponentIntegrity TPM member exposes no
 // signed-measurement action. Nothing may be assembled from an HPE-shaped constant.
 func TestClientWorksAgainstADellShapedBMC(t *testing.T) {
 	routes := map[string]string{
-		"/redfish/v1/Managers":                  `{"Members":[{"@odata.id":"/redfish/v1/Managers/iDRAC.Embedded.1"}]}`,
-		"/redfish/v1/Systems":                   `{"Members":[{"@odata.id":"/redfish/v1/Systems/System.Embedded.1"}]}`,
-		"/redfish/v1/Managers/iDRAC.Embedded.1": `{"Model":"17G Monolithic","FirmwareVersion":"1.30.30.52"}`,
-		"/redfish/v1/Systems/System.Embedded.1": `{"Model":"PowerEdge","SKU":"ABC1234"}`,
+		"/redfish/v1/Managers": `{"Members":[{"@odata.id":"/redfish/v1/Managers/iDRAC.Embedded.1"}]}`,
 		"/redfish/v1/Managers/iDRAC.Embedded.1/Certificates": `{"Members":[
 			{"@odata.id":"/redfish/v1/Managers/iDRAC.Embedded.1/Certificates/iDEVID_ECC_NIST_P384"}]}`,
 		"/redfish/v1/Managers/iDRAC.Embedded.1/Certificates/iDEVID_ECC_NIST_P384": `{
@@ -275,14 +133,6 @@ func TestClientWorksAgainstADellShapedBMC(t *testing.T) {
 	}))
 	defer server.Close()
 	client := clientFor(server)
-
-	manager, err := client.Manager(t.Context())
-	require.NoError(t, err)
-	assert.Equal(t, "17G Monolithic", manager.Model, "resolved through the collection, not /Managers/1")
-
-	system, err := client.System(t.Context())
-	require.NoError(t, err)
-	assert.Equal(t, "PowerEdge", system.Model)
 
 	chain, err := client.IDevIDChain(t.Context())
 	require.NoError(t, err, "the IDevID is in the standard collection, not HPE's OEM path")
@@ -399,36 +249,6 @@ func TestIDevIDChainFallsBackUnlessTheCollectionFailedToList(t *testing.T) {
 	})
 }
 
-// Every passthrough device and then the quote search the same ComponentIntegrity members, so the
-// collection is read once per client rather than once per search.
-func TestComponentIntegrityIsReadOncePerClient(t *testing.T) {
-	var mu sync.Mutex
-	reads := map[string]int{}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		reads[r.URL.Path]++
-		mu.Unlock()
-		if !serveTPMDiscovery(w, r) {
-			http.NotFound(w, r)
-		}
-	}))
-	defer server.Close()
-	client := clientFor(server)
-
-	for range 2 {
-		_, _, _, err := client.ComponentIntegrityFor(t.Context(), testMAC)
-		require.ErrorContains(t, err, "no SPDM component on the BMC reports MAC")
-	}
-	target, err := client.quoteTarget(t.Context())
-	require.NoError(t, err)
-	assert.Equal(t, "/quote", target)
-
-	mu.Lock()
-	defer mu.Unlock()
-	assert.Equal(t, 1, reads["/redfish/v1/ComponentIntegrity"])
-	assert.Equal(t, 1, reads["/redfish/v1/ComponentIntegrity/TPM-1"])
-}
-
 // The client sends the nonce and PCR selection exactly as given. How long a nonce a BMC will sign
 // intact is the caller's decision, not something the client fixes up.
 func TestTPMSignedMeasurementsSendsTheRequestUnmodified(t *testing.T) {
@@ -529,171 +349,151 @@ func TestQuoteTargetDoesNotMistakeAnUnreadableMemberForNoSupport(t *testing.T) {
 	assert.Equal(t, 2, reads, "a snapshot with an unreadable member must not be cached")
 }
 
-// The measurement set is decoded field by field from what the BMC serves.
-func TestComponentIntegrityForDecodesTheMeasurementSet(t *testing.T) {
-	spdm := `"ComponentIntegrityTypeVersion":"1.2.0",
-		"SPDM":{"IdentityAuthentication":{"ResponderAuthentication":{"VerificationStatus":"Success"}},
-		"MeasurementSet":{"MeasurementSpecification":"DMTF","Measurements":[
-			{"MeasurementIndex":1,"Measurement":"YWJj","MeasurementType":"ImmutableROM",
-			 "MeasurementHashAlgorithm":"TPM_ALG_SHA_256"}]}}`
-	server := fakeBMCWithSPDM(t, "/redfish/v1/Chassis/1/NetworkAdapters/DA000000", spdm)
-	defer server.Close()
-
-	ci, _, _, err := clientFor(server).ComponentIntegrityFor(t.Context(), testMAC)
-
-	require.NoError(t, err)
-	assert.Equal(t, "1.2.0", ci.TypeVersion)
-	assert.Equal(t, VerificationSuccess, ci.SPDM.IdentityAuthentication.ResponderAuthentication.VerificationStatus)
-	assert.Equal(t, "DMTF", ci.SPDM.MeasurementSet.MeasurementSpecification)
-	require.Len(t, ci.SPDM.MeasurementSet.Measurements, 1)
-	m := ci.SPDM.MeasurementSet.Measurements[0]
-	assert.Equal(t, 1, m.MeasurementIndex)
-	assert.Equal(t, "YWJj", m.Measurement)
-	assert.Equal(t, "ImmutableROM", m.MeasurementType)
-	assert.Equal(t, "TPM_ALG_SHA_256", m.MeasurementHashAlgorithm)
-}
-
-// Some iLO versions list a device twice, once without measurements. The entry with measurements
-// must win whichever order the BMC lists them in.
-func TestComponentIntegrityForPrefersTheEntryWithMeasurements(t *testing.T) {
-	for name, members := range map[string][]string{
-		"measured listed second": {"Bare", "Measured"},
-		"measured listed first":  {"Measured", "Bare"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			server, _ := serveRoutes(t, duplicateRoutes(members[0], members[1]))
-
-			ci, _, _, err := clientFor(server).ComponentIntegrityFor(t.Context(), testMAC)
-
-			require.NoError(t, err)
-			assert.Equal(t, "Measured", ci.ID)
-		})
-	}
-}
-
-// The preference holds only between entries that can be read: one that cannot does not stop a bare
-// duplicate from matching.
-func TestComponentIntegrityForMatchesABareEntryWhenTheMeasuredOneIsUnreadable(t *testing.T) {
-	routes := duplicateRoutes("Bare", "Measured")
-	delete(routes, "/redfish/v1/ComponentIntegrity/Measured")
-	server, _ := serveRoutes(t, routes)
-
-	ci, _, _, err := clientFor(server).ComponentIntegrityFor(t.Context(), testMAC)
-
-	require.NoError(t, err)
-	assert.Equal(t, "Bare", ci.ID)
-}
-
-// duplicateRoutes is bmcRoutes with the NIC listed twice, as Bare (no measurements) and Measured,
-// in the given order.
-func duplicateRoutes(first, second string) map[string]string {
-	const adapterURI = "/redfish/v1/Chassis/1/NetworkAdapters/DA000000"
-	routes := bmcRoutes(adapterURI, "")
-	routes["/redfish/v1/ComponentIntegrity"] = `{"Members":[
-		{"@odata.id":"/redfish/v1/ComponentIntegrity/` + first + `"},
-		{"@odata.id":"/redfish/v1/ComponentIntegrity/` + second + `"}]}`
-	routes["/redfish/v1/ComponentIntegrity/Bare"] = `{"Id":"Bare","ComponentIntegrityType":"SPDM",
-		"SPDM":{},"TargetComponentURI":"` + adapterURI + `"}`
-	routes["/redfish/v1/ComponentIntegrity/Measured"] = `{"Id":"Measured","ComponentIntegrityType":"SPDM",
-		"SPDM":{"MeasurementSet":{"Measurements":[{"MeasurementIndex":1,"Measurement":"YWJj"}]}},
-		"TargetComponentURI":"` + adapterURI + `"}`
-	return routes
-}
-
-// Every passthrough NIC searches the same components, so a later lookup reuses the adapters earlier
-// ones resolved, and the ports of each adapter they read in full, rather than walking the BMC again.
-func TestComponentIntegrityForResolvesEachAdapterOncePerClient(t *testing.T) {
-	server, reads := serveRoutes(t, bmcRoutes("/redfish/v1/Chassis/1/NetworkAdapters/00000000", ""))
+// The BMC's own TPM is found without reading the member listed ahead of it, and a second search on
+// the same client reads nothing.
+func TestQuoteTargetReadsTheTPMMembersFirst(t *testing.T) {
+	const (
+		slot = "/redfish/v1/ComponentIntegrity/Slot-1"
+		tpm  = "/redfish/v1/ComponentIntegrity/TPM-1"
+	)
+	server, reads := serveRoutes(t, map[string]string{
+		"/redfish/v1/Managers":           `{"Members":[{"@odata.id":"/redfish/v1/Managers/1"}]}`,
+		"/redfish/v1/ComponentIntegrity": `{"Members":[{"@odata.id":"` + slot + `"},{"@odata.id":"` + tpm + `"}]}`,
+		slot:                             `{"ComponentIntegrityType":"SPDM","TargetComponentURI":"/redfish/v1/Chassis/1"}`,
+		tpm: `{"ComponentIntegrityType":"TPM","TargetComponentURI":"/redfish/v1/Managers/1",
+			"Actions":{"#ComponentIntegrity.TPMGetSignedMeasurements":{"target":"/quote"}}}`,
+	})
 	client := clientFor(server)
 
-	// A MAC the adapter does not carry reads all of it; the next lookup finds testMAC in what was read.
-	_, _, _, err := client.ComponentIntegrityFor(t.Context(), "aa:bb:cc:dd:ee:ff")
-	require.ErrorContains(t, err, "no SPDM component on the BMC reports MAC")
-	_, _, bmcMAC, err := client.ComponentIntegrityFor(t.Context(), testMAC)
-	require.NoError(t, err)
-	assert.Equal(t, testMAC, bmcMAC)
-
-	for _, path := range []string{
-		"/redfish/v1/Chassis/1/NetworkAdapters/00000000",
-		"/redfish/v1/Chassis/1/NetworkAdapters",
-		"/redfish/v1/Chassis/1/NetworkAdapters/DA000000",
-		"/redfish/v1/Chassis/1/NetworkAdapters/DA000000/Ports",
-		"/redfish/v1/Chassis/1/NetworkAdapters/DA000000/Ports/1",
-	} {
-		assert.Equal(t, 1, reads(path), path)
+	for range 2 {
+		target, err := client.quoteTarget(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, "/quote", target)
 	}
+	assert.Equal(t, 0, reads(slot), "listed first, but the TPM is found without it")
+	assert.Equal(t, 1, reads(tpm))
+	assert.Equal(t, 1, reads("/redfish/v1/ComponentIntegrity"))
 }
 
-// A lookup that stops at its match has read only part of the adapter, so nothing is remembered: the
-// other port's NIC must still be found on the same client.
-func TestComponentIntegrityForFindsBothPortsOfADualPortAdapter(t *testing.T) {
-	const otherMAC = "00:00:5e:00:53:11"
-	routes := bmcRoutes("/redfish/v1/Chassis/1/NetworkAdapters/DA000000", "")
-	routes["/redfish/v1/Chassis/1/NetworkAdapters/DA000000/Ports"] = `{"Members":[
-		{"@odata.id":"/redfish/v1/Chassis/1/NetworkAdapters/DA000000/Ports/1"},
-		{"@odata.id":"/redfish/v1/Chassis/1/NetworkAdapters/DA000000/Ports/2"}]}`
-	routes["/redfish/v1/Chassis/1/NetworkAdapters/DA000000/Ports/2"] = `{
-		"Ethernet":{"AssociatedMACAddresses":["` + otherMAC + `"]}}`
-	server, _ := serveRoutes(t, routes)
-	client := clientFor(server)
-
-	for _, mac := range []string{testMAC, otherMAC} {
-		_, _, bmcMAC, err := client.ComponentIntegrityFor(t.Context(), mac)
-		require.NoError(t, err, mac)
-		assert.Equal(t, mac, bmcMAC)
-	}
-}
-
-// A port that could not be read leaves the adapter's MACs unknown rather than empty, so the next
-// lookup reads them again.
-func TestComponentIntegrityForRereadsAnAdapterWithAnUnreadablePort(t *testing.T) {
-	const port = "/redfish/v1/Chassis/1/NetworkAdapters/DA000000/Ports/1"
-	routes := bmcRoutes("/redfish/v1/Chassis/1/NetworkAdapters/DA000000", "")
-	var portDown atomic.Bool
-	portDown.Store(true)
+// A member that fails to read does not stop the search, and once the BMC's own TPM is found the
+// next search reads nothing, that member included.
+func TestQuoteTargetLooksPastAMemberThatFailedToRead(t *testing.T) {
+	var mu sync.Mutex
+	reads := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, ok := routes[r.URL.Path]
-		if !ok || (r.URL.Path == port && portDown.Load()) {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
+		switch r.URL.Path {
+		case "/redfish/v1/ComponentIntegrity":
+			_, _ = w.Write([]byte(`{"Members":[
+				{"@odata.id":"/redfish/v1/ComponentIntegrity/TPM-0"},
+				{"@odata.id":"/redfish/v1/ComponentIntegrity/TPM-1"}]}`))
+		case "/redfish/v1/ComponentIntegrity/TPM-0":
+			mu.Lock()
+			reads++
+			mu.Unlock()
+			http.Error(w, "busy", http.StatusServiceUnavailable)
+		default:
+			if !serveTPMDiscovery(w, r) {
+				http.NotFound(w, r)
+			}
 		}
-		_, _ = w.Write([]byte(body))
 	}))
 	defer server.Close()
 	client := clientFor(server)
 
-	_, _, _, err := client.ComponentIntegrityFor(t.Context(), testMAC)
-	require.ErrorContains(t, err, "some were unreadable")
-
-	portDown.Store(false)
-	_, _, bmcMAC, err := client.ComponentIntegrityFor(t.Context(), testMAC)
-	require.NoError(t, err)
-	assert.Equal(t, testMAC, bmcMAC)
+	for range 2 {
+		target, err := client.quoteTarget(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, "/quote", target)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, 1, reads, "the second search already has its answer")
 }
 
-// A target that could not be read is not remembered as "not an adapter", so the next lookup reads it
-// again instead of reporting a definite miss.
-func TestComponentIntegrityForRereadsATargetThatCouldNotBeRead(t *testing.T) {
-	const target = "/redfish/v1/Chassis/1/NetworkAdapters/DA000000"
-	routes := bmcRoutes(target, "")
-	var targetDown atomic.Bool
-	targetDown.Store(true)
+// The name only orders the reads: a member not named for a TPM can still be the BMC's own.
+func TestQuoteTargetDoesNotDependOnTheMemberName(t *testing.T) {
+	server, _ := serveRoutes(t, map[string]string{
+		"/redfish/v1/Managers": `{"Members":[{"@odata.id":"/redfish/v1/Managers/1"}]}`,
+		"/redfish/v1/ComponentIntegrity": `{"Members":[
+			{"@odata.id":"/redfish/v1/ComponentIntegrity/Slot-1"},
+			{"@odata.id":"/redfish/v1/ComponentIntegrity/RoT"}]}`,
+		"/redfish/v1/ComponentIntegrity/Slot-1": `{"ComponentIntegrityType":"SPDM","TargetComponentURI":"/redfish/v1/Chassis/1"}`,
+		"/redfish/v1/ComponentIntegrity/RoT": `{"ComponentIntegrityType":"TPM","TargetComponentURI":"/redfish/v1/Managers/1",
+			"Actions":{"#ComponentIntegrity.TPMGetSignedMeasurements":{"target":"/quote"}}}`,
+	})
+
+	target, err := clientFor(server).quoteTarget(t.Context())
+
+	require.NoError(t, err)
+	assert.Equal(t, "/quote", target)
+}
+
+// More than one manager is not a single-node BMC, and guessing which is its own could read another
+// node's identity.
+func TestIDevIDChainRejectsMoreThanOneManager(t *testing.T) {
+	server, _ := serveRoutes(t, map[string]string{
+		"/redfish/v1/Managers": `{"Members":[
+			{"@odata.id":"/redfish/v1/Managers/1"},
+			{"@odata.id":"/redfish/v1/Managers/2"}]}`,
+	})
+
+	_, err := clientFor(server).IDevIDChain(t.Context())
+
+	require.ErrorContains(t, err, "/redfish/v1/Managers has 2 members, expected exactly one")
+}
+
+// A 200 with a JSON null body decodes as an empty resource rather than panicking: a null
+// Certificates collection lists no IDevID, so the OEM path is read, and a null certificate is not PEM.
+func TestIDevIDChainTreatsANullBodyAsEmpty(t *testing.T) {
+	oem := "/redfish/v1/Managers/1" + hpeIDevIDSuffix
+	server, reads := serveRoutes(t, map[string]string{
+		"/redfish/v1/Managers":                `{"Members":[{"@odata.id":"/redfish/v1/Managers/1"}]}`,
+		"/redfish/v1/Managers/1/Certificates": "null",
+		oem:                                   "null",
+	})
+
+	_, err := clientFor(server).IDevIDChain(t.Context())
+
+	require.ErrorContains(t, err, "BMC identity certificate is not PEM")
+	assert.Equal(t, 1, reads(oem))
+}
+
+// A collection the BMC failed to list is not kept, so the next search lists it again.
+func TestQuoteTargetListsTheCollectionAgainAfterAFailure(t *testing.T) {
+	var mu sync.Mutex
+	lists := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, ok := routes[r.URL.Path]
-		if !ok || (r.URL.Path == target && targetDown.Load()) {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
+		if r.URL.Path == "/redfish/v1/ComponentIntegrity" {
+			mu.Lock()
+			lists++
+			first := lists == 1
+			mu.Unlock()
+			if first {
+				http.Error(w, "busy", http.StatusServiceUnavailable)
+				return
+			}
 		}
-		_, _ = w.Write([]byte(body))
+		if !serveTPMDiscovery(w, r) {
+			http.NotFound(w, r)
+		}
 	}))
 	defer server.Close()
 	client := clientFor(server)
 
-	_, _, _, err := client.ComponentIntegrityFor(t.Context(), testMAC)
-	require.ErrorContains(t, err, "some were unreadable")
-
-	targetDown.Store(false)
-	_, _, bmcMAC, err := client.ComponentIntegrityFor(t.Context(), testMAC)
+	_, err := client.quoteTarget(t.Context())
+	require.ErrorContains(t, err, "returned 503")
+	target, err := client.quoteTarget(t.Context())
 	require.NoError(t, err)
-	assert.Equal(t, testMAC, bmcMAC)
+	assert.Equal(t, "/quote", target)
+}
+
+// A BMC that does not answer fails the request rather than reading as a resource that is absent.
+func TestIDevIDChainReportsABMCThatDoesNotAnswer(t *testing.T) {
+	server := httptest.NewServer(http.NotFoundHandler())
+	server.Close() // nothing will answer
+
+	_, err := clientFor(server).IDevIDChain(t.Context())
+
+	require.ErrorContains(t, err, "request to /redfish/v1/Managers failed")
+	assert.NotErrorIs(t, err, ErrNotFound)
 }
